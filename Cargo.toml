@@ -1,6 +1,6 @@
 [package]
 name = "glasscam"
-version = "0.0.2"
+version = "0.1.0"
 edition = "2024"
 
 [lib]
@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 [dependencies]
 rust-glass = { path = "rust-glass/crates/rust-glass" }
 log = "0.4"
+jni = "0.21"
 
 [profile.release]
 lto = "fat"

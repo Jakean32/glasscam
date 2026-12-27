@@ -1,7 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <application android:label="GlassCam" android:theme="@style/Theme.AppCompat.NoActionBar">
-        <activity android:name="dev.rustglass.GlassActivity" android:exported="true"
+        <activity android:name=".CameraActivity" android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density">
             <meta-data android:name="android.app.lib_name" android:value="glasscam" />
             <intent-filter>
