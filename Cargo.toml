@@ -1,0 +1,14 @@
+[package]
+name = "glasscam"
+version = "0.0.1"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rust-glass = { path = "rust-glass/crates/rust-glass" }
+log = "0.4"
+
+[workspace]
+exclude = ["rust-glass"]
