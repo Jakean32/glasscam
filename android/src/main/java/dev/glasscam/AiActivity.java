@@ -1,33 +1,40 @@
 package dev.glasscam;
 
+import android.app.AlertDialog;
 import android.content.ContentValues;
+import android.content.SharedPreferences;
 import android.database.ContentObserver;
 import android.database.Cursor;
 import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.provider.MediaStore.Images.Media;
-import android.widget.Toast;
+import android.view.Gravity;
+import android.widget.*;
 import java.io.*;
 import java.nio.*;
+import java.util.concurrent.*;
 import org.tensorflow.lite.Interpreter;
 
-/** After a zoomed photo is saved, adds an ESRGAN-upscaled copy (name_AI.jpg). */
+/** Settings, plus an ESRGAN-upscaled copy of zoomed photos. */
 public class AiActivity extends CameraActivity {
-    private Handler ai;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private ContentObserver observer;
+    private SharedPreferences prefs;
     private String pending = "";
     private float factor = 1;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
-        HandlerThread t = new HandlerThread("ai");
+        prefs = getSharedPreferences("glasscam", MODE_PRIVATE);
+        HandlerThread t = new HandlerThread("watch");
         t.start();
-        ai = new Handler(t.getLooper());
-        observer = new ContentObserver(ai) {
+        observer = new ContentObserver(new Handler(t.getLooper())) {
             @Override public void onChange(boolean self) { check(); }
         };
         getContentResolver().registerContentObserver(Media.EXTERNAL_CONTENT_URI, true, observer);
+        addSettingsButton();
     }
 
     @Override protected void onDestroy() {
@@ -35,7 +42,33 @@ public class AiActivity extends CameraActivity {
         super.onDestroy();
     }
 
+    private void addSettingsButton() {
+        float dp = getResources().getDisplayMetrics().density;
+        TextView gear = new TextView(this);
+        gear.setText("\u2699");
+        gear.setTextSize(24);
+        gear.setTextColor(Color.WHITE);
+        gear.setGravity(Gravity.CENTER);
+        GradientDrawable round = new GradientDrawable();
+        round.setShape(GradientDrawable.OVAL);
+        round.setColor(0x40FFFFFF);
+        round.setStroke((int) dp, 0x80FFFFFF);
+        gear.setBackground(round);
+        gear.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Settings")
+                .setMultiChoiceItems(new String[]{"AI upscaling (zoom 2.5\u00d7 and up)", "Save only the best photo"},
+                        new boolean[]{prefs.getBoolean("ai", true), prefs.getBoolean("only", true)},
+                        (d, i, on) -> prefs.edit().putBoolean(i == 0 ? "ai" : "only", on).apply())
+                .setPositiveButton("Done", null).show());
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams((int) (48 * dp), (int) (48 * dp), Gravity.TOP | Gravity.END);
+        p.setMargins(0, (int) (36 * dp), (int) (24 * dp), 0);
+        addContentView(gear, p);
+    }
+
     private void toast(String s) { runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show()); }
+
+    private void delete(String name) {
+        getContentResolver().delete(Media.EXTERNAL_CONTENT_URI, Media.DISPLAY_NAME + "=?", new String[]{name});
+    }
 
     private void check() {
         try (Cursor c = getContentResolver().query(Media.EXTERNAL_CONTENT_URI, new String[]{Media._ID, Media.DISPLAY_NAME},
@@ -50,12 +83,18 @@ public class AiActivity extends CameraActivity {
                     f.setAccessible(true);
                     factor = 1 + 3 * f.getInt(this) / 100f;
                 }
-            } else if (name.equals(pending + ".jpg") && factor >= 2.5f) {
+            } else if (name.equals(pending + ".jpg")) {
                 Uri uri = Uri.withAppendedPath(Media.EXTERNAL_CONTENT_URI, c.getString(0));
                 String base = pending;
                 float z = factor;
                 pending = "";
-                ai.postDelayed(() -> upscale(uri, base, z), 2000);
+                boolean only = prefs.getBoolean("only", true);
+                if (only) delete(base + "_original.jpg");
+                if (prefs.getBoolean("ai", true) && z >= 2.5f) worker.execute(() -> {
+                    SystemClock.sleep(2000);
+                    // Only remove the normal photo once the AI one is safely written.
+                    if (upscale(uri, base, z) && only) delete(base + ".jpg");
+                });
             }
         } catch (Exception e) { toast("AI: " + e); }
     }
@@ -72,7 +111,7 @@ public class AiActivity extends CameraActivity {
         }
     }
 
-    private void upscale(Uri uri, String base, float z) {
+    private boolean upscale(Uri uri, String base, float z) {
         long start = SystemClock.elapsedRealtime();
         toast("AI upscaling, keep the app open");
         try (Interpreter net = new Interpreter(model(), new Interpreter.Options().setNumThreads(4));
@@ -110,10 +149,14 @@ public class AiActivity extends CameraActivity {
             v.put(Media.MIME_TYPE, "image/jpeg");
             v.put(Media.RELATIVE_PATH, "Pictures/GlassCam");
             try (OutputStream o = getContentResolver().openOutputStream(getContentResolver().insert(Media.EXTERNAL_CONTENT_URI, v))) {
-                out.compress(Bitmap.CompressFormat.JPEG, 95, o);
+                if (!out.compress(Bitmap.CompressFormat.JPEG, 95, o)) throw new IOException("write failed");
             }
             toast("AI photo saved after " + (SystemClock.elapsedRealtime() - start) / 1000 + " s");
-        } catch (Throwable e) { toast("AI failed: " + e); }
+            return true;
+        } catch (Throwable e) {
+            toast("AI failed: " + e);
+            return false;
+        }
     }
 
     private static int clip(float v) { return v < 0 ? 0 : v > 255 ? 255 : Math.round(v); }
