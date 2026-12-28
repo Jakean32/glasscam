@@ -1,8 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <application android:label="GlassCam" android:icon="@mipmap/ic_launcher" android:largeHeap="true" android:theme="@style/Theme.AppCompat.NoActionBar">
-        <activity android:name=".AiActivity" android:exported="true"
+        <activity android:name=".AiActivity" android:exported="true" android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density">
             <meta-data android:name="android.app.lib_name" android:value="glasscam" />
             <intent-filter>

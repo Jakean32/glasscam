@@ -1,73 +1,159 @@
 package dev.glasscam;
 
-import android.app.AlertDialog;
+import android.Manifest;
 import android.content.ContentValues;
 import android.content.SharedPreferences;
 import android.database.ContentObserver;
 import android.database.Cursor;
 import android.graphics.*;
-import android.graphics.drawable.GradientDrawable;
+import android.hardware.camera2.*;
+import android.media.ImageReader;
+import android.media.MediaRecorder;
 import android.net.Uri;
 import android.os.*;
+import android.provider.MediaStore;
 import android.provider.MediaStore.Images.Media;
-import android.view.Gravity;
-import android.widget.*;
+import android.view.Surface;
+import android.widget.Toast;
 import java.io.*;
 import java.nio.*;
+import java.util.Arrays;
 import java.util.concurrent.*;
 import org.tensorflow.lite.Interpreter;
 
-/** Settings, plus an ESRGAN-upscaled copy of zoomed photos. */
+/** Video recording, plus an ESRGAN-upscaled copy of zoomed photos. */
 public class AiActivity extends CameraActivity {
+    private static native int nativePoll(int arg);
+
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Handler ui = new Handler(Looper.getMainLooper());
     private ContentObserver observer;
     private SharedPreferences prefs;
     private String pending = "";
     private float factor = 1;
+    private boolean wanted = false;
+    private MediaRecorder recorder;
+    private CameraCaptureSession videoSession;
+    private ParcelFileDescriptor file;
+
+    private final Runnable poll = new Runnable() {
+        public void run() {
+            int s = nativePoll(-1);
+            prefs.edit().putInt("bits", s & ~4).apply();
+            boolean record = (s & 4) != 0;
+            if (record != wanted) {
+                wanted = record;
+                if (!record) camera(AiActivity.this::stopVideo);
+                else if ((s & 16) != 0 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != 0) {
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 2);
+                    nativePoll(-2);
+                    wanted = false;
+                } else camera(() -> startVideo(s));
+            }
+            ui.postDelayed(this, 150);
+        }
+    };
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getSharedPreferences("glasscam", MODE_PRIVATE);
+        nativePoll(prefs.getInt("bits", 27));
         HandlerThread t = new HandlerThread("watch");
         t.start();
         observer = new ContentObserver(new Handler(t.getLooper())) {
             @Override public void onChange(boolean self) { check(); }
         };
         getContentResolver().registerContentObserver(Media.EXTERNAL_CONTENT_URI, true, observer);
-        addSettingsButton();
     }
 
+    @Override protected void onResume() { super.onResume(); ui.post(poll); }
+    @Override protected void onPause() {
+        ui.removeCallbacks(poll);
+        nativePoll(-2);
+        wanted = false;
+        camera(this::stopVideo);
+        super.onPause();
+    }
     @Override protected void onDestroy() {
         getContentResolver().unregisterContentObserver(observer);
         super.onDestroy();
     }
 
-    private void addSettingsButton() {
-        float dp = getResources().getDisplayMetrics().density;
-        TextView gear = new TextView(this);
-        gear.setText("\u2699");
-        gear.setTextSize(24);
-        gear.setTextColor(Color.WHITE);
-        gear.setGravity(Gravity.CENTER);
-        GradientDrawable round = new GradientDrawable();
-        round.setShape(GradientDrawable.OVAL);
-        round.setColor(0x40FFFFFF);
-        round.setStroke((int) dp, 0x80FFFFFF);
-        gear.setBackground(round);
-        gear.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Settings")
-                .setMultiChoiceItems(new String[]{"AI upscaling (zoom 2.5\u00d7 and up)", "Save only the best photo"},
-                        new boolean[]{prefs.getBoolean("ai", true), prefs.getBoolean("only", true)},
-                        (d, i, on) -> prefs.edit().putBoolean(i == 0 ? "ai" : "only", on).apply())
-                .setPositiveButton("Done", null).show());
-        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams((int) (48 * dp), (int) (48 * dp), Gravity.TOP | Gravity.END);
-        p.setMargins(0, (int) (36 * dp), (int) (24 * dp), 0);
-        addContentView(gear, p);
-    }
-
     private void toast(String s) { runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show()); }
 
-    private void delete(String name) {
-        getContentResolver().delete(Media.EXTERNAL_CONTENT_URI, Media.DISPLAY_NAME + "=?", new String[]{name});
+    // The camera itself lives in CameraActivity's private fields.
+    private static java.lang.reflect.Field field(String n) throws Exception {
+        java.lang.reflect.Field f = CameraActivity.class.getDeclaredField(n);
+        f.setAccessible(true);
+        return f;
+    }
+    private Object call(String n, Class<?> type, Object... args) throws Exception {
+        java.lang.reflect.Method m = type == null ? CameraActivity.class.getDeclaredMethod(n) : CameraActivity.class.getDeclaredMethod(n, type);
+        m.setAccessible(true);
+        return m.invoke(this, args);
+    }
+    private void camera(Runnable r) {
+        try { ((Handler) field("handler").get(this)).post(r); } catch (Exception e) { toast("Camera: " + e); }
+    }
+
+    private void startVideo(int s) {
+        try {
+            CameraDevice device = (CameraDevice) field("device").get(this);
+            ImageReader preview = (ImageReader) field("preview").get(this);
+            boolean hd = (s & 8) != 0;
+            ContentValues v = new ContentValues();
+            v.put(Media.DISPLAY_NAME, "VID_" + System.currentTimeMillis() + ".mp4");
+            v.put(Media.MIME_TYPE, "video/mp4");
+            v.put(Media.RELATIVE_PATH, "Movies/GlassCam");
+            file = getContentResolver().openFileDescriptor(getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v), "rw");
+            recorder = new MediaRecorder();
+            if ((s & 16) != 0) recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER);
+            recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+            recorder.setOutputFile(file.getFileDescriptor());
+            recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+            recorder.setVideoSize(hd ? 1920 : 1280, hd ? 1080 : 720);
+            recorder.setVideoFrameRate(30);
+            recorder.setVideoEncodingBitRate(hd ? 14000000 : 8000000);
+            if ((s & 16) != 0) {
+                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                recorder.setAudioEncodingBitRate(128000);
+                recorder.setAudioSamplingRate(48000);
+            }
+            recorder.setOrientationHint((Integer) call("rotation", null));
+            recorder.prepare();
+            Surface target = recorder.getSurface();
+            field("session").set(this, null);
+            device.createCaptureSession(Arrays.asList(preview.getSurface(), target), new CameraCaptureSession.StateCallback() {
+                public void onConfigured(CameraCaptureSession c) {
+                    try {
+                        videoSession = c;
+                        CaptureRequest.Builder b = (CaptureRequest.Builder) call("request", int.class, CameraDevice.TEMPLATE_RECORD);
+                        b.addTarget(preview.getSurface());
+                        b.addTarget(target);
+                        c.setRepeatingRequest(b.build(), null, null);
+                        recorder.start();
+                    } catch (Exception e) { videoFailed(e); }
+                }
+                public void onConfigureFailed(CameraCaptureSession c) { videoFailed(null); }
+            }, (Handler) field("handler").get(this));
+        } catch (Exception e) { videoFailed(e); }
+    }
+
+    private void videoFailed(Exception e) {
+        toast("Recording failed: " + e);
+        nativePoll(-2);
+        stopVideo();
+    }
+
+    private void stopVideo() {
+        if (recorder == null) return;
+        if (videoSession != null) { videoSession.close(); videoSession = null; }
+        try { recorder.stop(); toast("Video saved"); } catch (Exception e) { toast("No video recorded"); }
+        recorder.release();
+        recorder = null;
+        try { file.close(); } catch (Exception ignored) { }
+        try { call("start", null); } catch (Exception e) { toast("Camera: " + e); }
     }
 
     private void check() {
@@ -79,24 +165,26 @@ public class AiActivity extends CameraActivity {
                 String base = name.replace("_original.jpg", "");
                 if (!base.equals(pending)) {
                     pending = base;
-                    java.lang.reflect.Field f = CameraActivity.class.getDeclaredField("zoom");
-                    f.setAccessible(true);
-                    factor = 1 + 3 * f.getInt(this) / 100f;
+                    factor = 1 + 3 * field("zoom").getInt(this) / 100f;
                 }
             } else if (name.equals(pending + ".jpg")) {
                 Uri uri = Uri.withAppendedPath(Media.EXTERNAL_CONTENT_URI, c.getString(0));
                 String base = pending;
                 float z = factor;
                 pending = "";
-                boolean only = prefs.getBoolean("only", true);
+                int bits = prefs.getInt("bits", 27);
+                boolean only = (bits & 2) != 0;
                 if (only) delete(base + "_original.jpg");
-                if (prefs.getBoolean("ai", true) && z >= 2.5f) worker.execute(() -> {
+                if ((bits & 1) != 0 && z >= 2.5f) worker.execute(() -> {
                     SystemClock.sleep(2000);
-                    // Only remove the normal photo once the AI one is safely written.
                     if (upscale(uri, base, z) && only) delete(base + ".jpg");
                 });
             }
         } catch (Exception e) { toast("AI: " + e); }
+    }
+
+    private void delete(String name) {
+        getContentResolver().delete(Media.EXTERNAL_CONTENT_URI, Media.DISPLAY_NAME + "=?", new String[]{name});
     }
 
     private ByteBuffer model() throws IOException {
@@ -112,7 +200,6 @@ public class AiActivity extends CameraActivity {
     }
 
     private boolean upscale(Uri uri, String base, float z) {
-        long start = SystemClock.elapsedRealtime();
         toast("AI upscaling, keep the app open");
         try (Interpreter net = new Interpreter(model(), new Interpreter.Options().setNumThreads(4));
              InputStream in = getContentResolver().openInputStream(uri)) {
@@ -151,7 +238,7 @@ public class AiActivity extends CameraActivity {
             try (OutputStream o = getContentResolver().openOutputStream(getContentResolver().insert(Media.EXTERNAL_CONTENT_URI, v))) {
                 if (!out.compress(Bitmap.CompressFormat.JPEG, 95, o)) throw new IOException("write failed");
             }
-            toast("AI photo saved after " + (SystemClock.elapsedRealtime() - start) / 1000 + " s");
+            toast("AI photo saved");
             return true;
         } catch (Throwable e) {
             toast("AI failed: " + e);
