@@ -21,7 +21,7 @@ import java.util.Arrays;
 import java.util.concurrent.*;
 import org.tensorflow.lite.Interpreter;
 
-/** Video recording, plus an ESRGAN-upscaled copy of zoomed photos. */
+/** Level video recording, plus an ESRGAN-upscaled copy of zoomed photos. */
 public class AiActivity extends CameraActivity {
     private static native int nativePoll(int arg);
 
@@ -33,6 +33,7 @@ public class AiActivity extends CameraActivity {
     private float factor = 1;
     private boolean wanted = false;
     private MediaRecorder recorder;
+    private Level level;
     private CameraCaptureSession videoSession;
     private ParcelFileDescriptor file;
 
@@ -81,7 +82,6 @@ public class AiActivity extends CameraActivity {
 
     private void toast(String s) { runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show()); }
 
-    // The camera itself lives in CameraActivity's private fields.
     private static java.lang.reflect.Field field(String n) throws Exception {
         java.lang.reflect.Field f = CameraActivity.class.getDeclaredField(n);
         f.setAccessible(true);
@@ -101,6 +101,7 @@ public class AiActivity extends CameraActivity {
             CameraDevice device = (CameraDevice) field("device").get(this);
             ImageReader preview = (ImageReader) field("preview").get(this);
             boolean hd = (s & 8) != 0;
+            int w = hd ? 1920 : 1280, h = hd ? 1080 : 720;
             ContentValues v = new ContentValues();
             v.put(Media.DISPLAY_NAME, "VID_" + System.currentTimeMillis() + ".mp4");
             v.put(Media.MIME_TYPE, "video/mp4");
@@ -112,7 +113,7 @@ public class AiActivity extends CameraActivity {
             recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
             recorder.setOutputFile(file.getFileDescriptor());
             recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
-            recorder.setVideoSize(hd ? 1920 : 1280, hd ? 1080 : 720);
+            recorder.setVideoSize(w, h);
             recorder.setVideoFrameRate(30);
             recorder.setVideoEncodingBitRate(hd ? 14000000 : 8000000);
             if ((s & 16) != 0) {
@@ -122,7 +123,8 @@ public class AiActivity extends CameraActivity {
             }
             recorder.setOrientationHint((Integer) call("rotation", null));
             recorder.prepare();
-            Surface target = recorder.getSurface();
+            level = new Level(this, recorder.getSurface(), w, h, field("facing").getInt(this) == CameraCharacteristics.LENS_FACING_FRONT);
+            Surface target = level.input();
             field("session").set(this, null);
             device.createCaptureSession(Arrays.asList(preview.getSurface(), target), new CameraCaptureSession.StateCallback() {
                 public void onConfigured(CameraCaptureSession c) {
@@ -131,8 +133,8 @@ public class AiActivity extends CameraActivity {
                         CaptureRequest.Builder b = (CaptureRequest.Builder) call("request", int.class, CameraDevice.TEMPLATE_RECORD);
                         b.addTarget(preview.getSurface());
                         b.addTarget(target);
-                        c.setRepeatingRequest(b.build(), null, null);
                         recorder.start();
+                        c.setRepeatingRequest(b.build(), null, null);
                     } catch (Exception e) { videoFailed(e); }
                 }
                 public void onConfigureFailed(CameraCaptureSession c) { videoFailed(null); }
@@ -149,6 +151,7 @@ public class AiActivity extends CameraActivity {
     private void stopVideo() {
         if (recorder == null) return;
         if (videoSession != null) { videoSession.close(); videoSession = null; }
+        if (level != null) { level.release(); level = null; }
         try { recorder.stop(); toast("Video saved"); } catch (Exception e) { toast("No video recorded"); }
         recorder.release();
         recorder = null;
