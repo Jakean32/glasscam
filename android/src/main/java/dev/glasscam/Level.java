@@ -8,14 +8,14 @@ import android.os.*;
 import android.view.*;
 import java.nio.*;
 
-/** Horizon lock: rotates camera frames against the tablet's roll on the GPU. */
+/** Full 360 degree horizon lock: rotates camera frames against the tablet's roll on the GPU. */
 class Level implements SensorEventListener {
-    private static final float LIMIT = (float) Math.toRadians(20);
     private final HandlerThread thread = new HandlerThread("level");
     private final SensorManager sensors;
     private final int screen;
     private final boolean front;
     private volatile float roll = 0;
+    private boolean first = true;
     private EGLDisplay display;
     private EGLContext context;
     private EGLSurface surface;
@@ -68,8 +68,8 @@ class Level implements SensorEventListener {
                 "#extension GL_OES_EGL_image_external : require\nprecision mediump float; varying vec2 p;"
                 + "uniform samplerExternalOES image; uniform mat4 tm; uniform float angle; uniform float aspect;"
                 + "void main(){ float c = cos(angle), s = sin(angle);"
-                // Fixed crop that hides the corners up to 20 degrees.
-                + "float k = 1.0 / (0.94 + 0.342 * aspect); vec2 q = p * vec2(aspect, 1.0) * k;"
+                // Fixed crop: the output stays inside the source at any angle.
+                + "float k = 1.0 / sqrt(aspect * aspect + 1.0); vec2 q = p * vec2(aspect, 1.0) * k;"
                 + "q = vec2(c * q.x + s * q.y, -s * q.x + c * q.y);"
                 + "vec2 uv = q / vec2(aspect, 1.0) * 0.5 + 0.5;"
                 + "gl_FragColor = texture2D(image, (tm * vec4(uv, 0.0, 1.0)).xy); }"));
@@ -107,13 +107,16 @@ class Level implements SensorEventListener {
         }, handler);
     }
 
+    private static double wrap(double a) { return Math.atan2(Math.sin(a), Math.cos(a)); }
+
     @Override public void onSensorChanged(SensorEvent e) {
         float x = e.values[0], y = e.values[1];
         if (x * x + y * y < 9) return; // lying flat: keep the last angle
-        double a = Math.atan2(x, y) - screen * Math.PI / 2;
-        a = Math.atan2(Math.sin(a), Math.cos(a));
-        float target = Math.max(-LIMIT, Math.min(LIMIT, (float) (front ? -a : a)));
-        roll += (target - roll) * 0.3f;
+        double a = wrap(Math.atan2(x, y) - screen * Math.PI / 2);
+        if (front) a = -a;
+        // Smooth along the shortest way, so passing upside down does not spin.
+        roll = (float) (first ? a : wrap(roll + wrap(a - roll) * 0.3));
+        first = false;
     }
     @Override public void onAccuracyChanged(Sensor s, int a) { }
 

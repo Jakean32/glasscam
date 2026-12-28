@@ -216,21 +216,36 @@ public class AiActivity extends CameraActivity {
             Canvas canvas = new Canvas(out);
             Bitmap tile = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888);
             int[] tp = new int[40000];
+            float[] o = new float[120000];
             ByteBuffer input = ByteBuffer.allocateDirect(50 * 50 * 12).order(ByteOrder.nativeOrder());
             ByteBuffer output = ByteBuffer.allocateDirect(200 * 200 * 12).order(ByteOrder.nativeOrder());
             float sx = w / (float) sw, sy = h / (float) sh;
             Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
             for (int ty = 0; ty < sh; ty += 42) for (int tx = 0; tx < sw; tx += 42) {
                 input.rewind();
+                float[] shift = new float[3];
                 for (int y = 0; y < 50; y++) for (int x = 0; x < 50; x++) {
                     int p = px[Math.max(0, Math.min(sh - 1, ty + y - 4)) * sw + Math.max(0, Math.min(sw - 1, tx + x - 4))];
                     input.putFloat((p >> 16) & 255).putFloat((p >> 8) & 255).putFloat(p & 255);
+                    if (x >= 4 && x < 46 && y >= 4 && y < 46) for (int k = 0; k < 3; k++) shift[k] += ((p >> (16 - 8 * k)) & 255) / 1764f;
                 }
                 input.rewind();
                 output.rewind();
                 net.run(input, output);
                 output.rewind();
-                for (int i = 0; i < 40000; i++) tp[i] = Color.rgb(clip(output.getFloat()), clip(output.getFloat()), clip(output.getFloat()));
+                output.asFloatBuffer().get(o);
+                // Colour match: give the AI tile the same average colour as the camera's pixels.
+                for (int y = 16; y < 184; y++) for (int x = 16; x < 184; x++) for (int k = 0; k < 3; k++) shift[k] -= o[(y * 200 + x) * 3 + k] / 28224f;
+                for (int y = 16; y < 184; y++) for (int x = 16; x < 184; x++) {
+                    int j = (y * 200 + x) * 3;
+                    int rgb = 0xff000000;
+                    for (int k = 0; k < 3; k++) {
+                        float v = o[j + k];
+                        float detail = v - (o[j + k - 3] + o[j + k + 3] + o[j + k - 600] + o[j + k + 600]) / 4;
+                        rgb |= clip(v + shift[k] + 0.5f * detail) << (16 - 8 * k);
+                    }
+                    tp[y * 200 + x] = rgb;
+                }
                 tile.setPixels(tp, 0, 200, 0, 0, 200, 200);
                 canvas.drawBitmap(tile, new Rect(16, 16, 184, 184), new RectF(tx * sx, ty * sy, (tx + 42) * sx, (ty + 42) * sy), paint);
             }
@@ -238,8 +253,8 @@ public class AiActivity extends CameraActivity {
             v.put(Media.DISPLAY_NAME, base + "_AI.jpg");
             v.put(Media.MIME_TYPE, "image/jpeg");
             v.put(Media.RELATIVE_PATH, "Pictures/GlassCam");
-            try (OutputStream o = getContentResolver().openOutputStream(getContentResolver().insert(Media.EXTERNAL_CONTENT_URI, v))) {
-                if (!out.compress(Bitmap.CompressFormat.JPEG, 95, o)) throw new IOException("write failed");
+            try (OutputStream os = getContentResolver().openOutputStream(getContentResolver().insert(Media.EXTERNAL_CONTENT_URI, v))) {
+                if (!out.compress(Bitmap.CompressFormat.JPEG, 97, os)) throw new IOException("write failed");
             }
             toast("AI photo saved");
             return true;
